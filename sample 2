@@ -1,0 +1,456 @@
+"""
+EVCS_IDS_App.py
+Single-file project containing:
+- Data loading + preprocessing for EV Charging Station dataset (expects /mnt/data/Indian_EV_Stations_Simplified.csv)
+- DNN model to detect anomalies/attacks on EVCS telemetry (TensorFlow/Keras)
+- Synthetic CAN-bus data generator (placeholder) and a CAN-bus IDS model (to be trained when real CAN logs are provided)
+- A minimal Flask app that serves inference endpoints and a simple HTML preview for the app
+- Embedded README and mitigation measures (printed at startup)
+
+How to use:
+1. Install dependencies:
+   pip install -r requirements.txt
+   (requirements listed in README below)
+2. To train EVCS detector:
+   python EVCS_IDS_App.py --train_evcs
+3. To train CAN IDS using synthetic data (placeholder):
+   python EVCS_IDS_App.py --train_can
+4. To run the app (uses saved models if available):
+   python EVCS_IDS_App.py --run
+5. To run built-in quick tests: python EVCS_IDS_App.py --run_tests
+
+Note: This file is intentionally conservative: it trains small models quickly for demonstration. For production you should:
+- Use robust data cleaning, feature engineering, and class-imbalance handling
+- Collect labeled CAN-bus traces from real vehicles/charging stations
+- Add secure model hosting, authentication, encryption, logging, and monitoring
+
+"""
+
+import os
+import argparse
+import json
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import classification_report
+import tensorflow as tf
+from tensorflow.keras import layers, models
+from flask import Flask, request, jsonify, render_template_string
+import joblib
+
+# ----------------------------- CONFIG -----------------------------
+EVCS_CSV = '/mnt/data/Indian_EV_Stations_Simplified.csv'
+EVCS_MODEL_PATH = 'evcs_dnn_model.h5'
+EVCS_SCALER_PATH = 'evcs_scaler.joblib'
+CAN_MODEL_PATH = 'can_ids_model.h5'
+CAN_SCALER_PATH = 'can_scaler.joblib'
+
+# ----------------------------- UTILITIES -----------------------------
+
+def load_evcs_data(csv_path=EVCS_CSV):
+    """Load EV charging station dataset and return a cleaned numeric dataframe and label column name.
+    If no label column present, synthesize a demo anomaly label using heuristics.
+    """
+    if not os.path.exists(csv_path):
+        raise FileNotFoundError(f"EVCS dataset not found at {csv_path}")
+
+    df = pd.read_csv(csv_path)
+
+    # quick inspection and safe defaults
+    if 'label' in df.columns:
+        label_col = 'label'
+    elif 'attack' in df.columns:
+        label_col = 'attack'
+    else:
+        # create a heuristic label: very large power draws or negative values flagged as anomalies
+        df['label'] = 0
+        if 'power_kw' in df.columns:
+            df.loc[df['power_kw'] > df['power_kw'].quantile(0.99), 'label'] = 1
+        else:
+            # fallback: mark small subset as anomalies for demo
+            df.loc[df.index % 50 == 0, 'label'] = 1
+        label_col = 'label'
+
+    # choose numeric features (drop obvious non-numeric columns)
+    numeric_df = df.select_dtypes(include=[np.number]).copy()
+    if label_col not in numeric_df.columns:
+        numeric_df[label_col] = df[label_col]
+
+    # drop rows with too many NaNs
+    numeric_df = numeric_df.dropna(axis=0, thresh=int(0.7 * numeric_df.shape[1]))
+    numeric_df = numeric_df.fillna(method='ffill').fillna(method='bfill')
+
+    return numeric_df, label_col
+
+
+def preprocess_features(df, label_col, scaler=None, fit_scaler=False):
+    X = df.drop(columns=[label_col]).values
+    y = df[label_col].values
+
+    if scaler is None and fit_scaler:
+        scaler = StandardScaler()
+        X = scaler.fit_transform(X)
+    elif scaler is not None:
+        X = scaler.transform(X)
+
+    return X, y, scaler
+
+
+# ----------------------------- EVCS DNN MODEL -----------------------------
+
+def build_evcs_dnn(input_dim, n_classes=2):
+    model = models.Sequential()
+    model.add(layers.Input(shape=(input_dim,)))
+    model.add(layers.Dense(128, activation='relu'))
+    model.add(layers.Dropout(0.2))
+    model.add(layers.Dense(64, activation='relu'))
+    model.add(layers.Dense(32, activation='relu'))
+    if n_classes == 2:
+        model.add(layers.Dense(1, activation='sigmoid'))
+        loss = 'binary_crossentropy'
+        metrics = ['accuracy']
+    else:
+        model.add(layers.Dense(n_classes, activation='softmax'))
+        loss = 'sparse_categorical_crossentropy'
+        metrics = ['accuracy']
+
+    model.compile(optimizer='adam', loss=loss, metrics=metrics)
+    return model
+
+
+def train_evcs_detector(csv_path=EVCS_CSV, model_path=EVCS_MODEL_PATH, scaler_path=EVCS_SCALER_PATH, epochs=10):
+    df, label_col = load_evcs_data(csv_path)
+    X, y, scaler = preprocess_features(df, label_col, scaler=None, fit_scaler=True)
+
+    # Convert labels to classes
+    unique_labels = np.unique(y)
+    if len(unique_labels) > 2:
+        n_classes = len(unique_labels)
+    else:
+        n_classes = 2
+
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+
+    model = build_evcs_dnn(input_dim=X.shape[1], n_classes=n_classes)
+
+    model.fit(X_train, y_train, validation_data=(X_test, y_test), epochs=epochs, batch_size=32)
+
+    # evaluate
+    preds = model.predict(X_test)
+    if n_classes == 2:
+        preds_binary = (preds.flatten() > 0.5).astype(int)
+        print(classification_report(y_test, preds_binary))
+    else:
+        preds_labels = np.argmax(preds, axis=1)
+        print(classification_report(y_test, preds_labels))
+
+    # save model and scaler
+    model.save(model_path)
+    joblib.dump(scaler, scaler_path)
+    print(f"Saved EVCS model to {model_path} and scaler to {scaler_path}")
+
+
+# ----------------------------- CAN BUS IDS (SYNTHETIC) -----------------------------
+
+def generate_synthetic_can_data(n_samples=5000, n_features=32, attack_ratio=0.05):
+    """Create synthetic CAN features (e.g., message frequency, id entropy, payload statistics) as a placeholder.
+    In production, replace this with real CAN bus captures and feature extraction (e.g., time delta, ID counts, payload entropy, ECU fingerprints).
+    """
+    rng = np.random.RandomState(42)
+    X = rng.normal(size=(n_samples, n_features))
+
+    # normal class
+    y = np.zeros(n_samples, dtype=int)
+    n_attack = int(n_samples * attack_ratio)
+    if n_attack > 0:
+        attack_idx = rng.choice(n_samples, size=n_attack, replace=False)
+        y[attack_idx] = 1
+        # introduce distinctive patterns for attacks
+        X[attack_idx, :min(5, n_features)] += rng.normal(loc=3.0, scale=1.0, size=(n_attack, min(5, n_features)))
+
+    return X, y
+
+
+def build_can_ids_model(input_dim):
+    model = models.Sequential([
+        layers.Input(shape=(input_dim,)),
+        layers.Dense(64, activation='relu'),
+        layers.Dropout(0.2),
+        layers.Dense(32, activation='relu'),
+        layers.Dense(1, activation='sigmoid')
+    ])
+    model.compile(optimizer='adam', loss='binary_crossentropy', metrics=['accuracy'])
+    return model
+
+
+def train_can_ids(model_path=CAN_MODEL_PATH, scaler_path=CAN_SCALER_PATH, epochs=5):
+    X, y = generate_synthetic_can_data(n_samples=2000, n_features=32, attack_ratio=0.05)
+    scaler = StandardScaler()
+    Xs = scaler.fit_transform(X)
+
+    X_train, X_test, y_train, y_test = train_test_split(Xs, y, test_size=0.2, random_state=42, stratify=y)
+
+    model = build_can_ids_model(input_dim=X.shape[1])
+    model.fit(X_train, y_train, validation_data=(X_test, y_test), epochs=epochs, batch_size=32)
+
+    preds = (model.predict(X_test).flatten() > 0.5).astype(int)
+    print(classification_report(y_test, preds))
+
+    model.save(model_path)
+    joblib.dump(scaler, scaler_path)
+    print(f"Saved CAN IDS model to {model_path} and scaler to {scaler_path}")
+
+
+# ----------------------------- INFERENCE HELPERS -----------------------------
+
+def load_models():
+    evcs_model = None
+    evcs_scaler = None
+    can_model = None
+    can_scaler = None
+
+    if os.path.exists(EVCS_MODEL_PATH) and os.path.exists(EVCS_SCALER_PATH):
+        evcs_model = tf.keras.models.load_model(EVCS_MODEL_PATH)
+        evcs_scaler = joblib.load(EVCS_SCALER_PATH)
+
+    if os.path.exists(CAN_MODEL_PATH) and os.path.exists(CAN_SCALER_PATH):
+        can_model = tf.keras.models.load_model(CAN_MODEL_PATH)
+        can_scaler = joblib.load(CAN_SCALER_PATH)
+
+    return evcs_model, evcs_scaler, can_model, can_scaler
+
+
+def explain_attack_evcs(features, model, feature_names=None):
+    """A simple gradient-based explanation for dense models. For production use SHAP/LIME/IntegratedGradients.
+    """
+    try:
+        inp = tf.convert_to_tensor(features.reshape(1, -1), dtype=tf.float32)
+        with tf.GradientTape() as tape:
+            tape.watch(inp)
+            out = model(inp)
+        grads = tape.gradient(out, inp).numpy().flatten()
+        names = feature_names if feature_names is not None else list(range(len(grads)))
+        contrib = list(zip(names, grads))
+        contrib_sorted = sorted(contrib, key=lambda x: -abs(x[1]))[:5]
+        return contrib_sorted
+    except Exception:
+        return []
+
+
+# ----------------------------- FLASK APP -----------------------------
+
+app = Flask(__name__)
+EVCS_MODEL, EVCS_SCALER, CAN_MODEL, CAN_SCALER = None, None, None, None
+
+HTML_PREVIEW = '''
+<!doctype html>
+<title>EVCS IDS Demo</title>
+<h1>EVCS & CAN IDS Demo</h1>
+<p>Use the endpoints <code>/predict_evcs</code> and <code>/predict_can</code> to POST JSON features for inference.</p>
+<form id="evcsForm">
+  <h3>EVCS prediction (JSON body)</h3>
+  <textarea id="evcsInput" rows="10" cols="80">{"features": [0.0, 0.1, 0.2]}</textarea><br>
+  <button type="button" onclick="sendEvcs()">Predict EVCS</button>
+</form>
+<pre id="out"></pre>
+<script>
+async function sendEvcs(){
+  const body = JSON.parse(document.getElementById('evcsInput').value);
+  const r = await fetch('/predict_evcs', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  const j = await r.json();
+  document.getElementById('out').innerText = JSON.stringify(j, null, 2);
+}
+</script>
+'''
+
+@app.route('/')
+def index():
+    return render_template_string(HTML_PREVIEW)
+
+@app.route('/predict_evcs', methods=['POST'])
+def predict_evcs():
+    global EVCS_MODEL, EVCS_SCALER
+    data = request.get_json(force=True)
+    features = np.array(data.get('features'))
+    if features.ndim == 1:
+        features = features.reshape(1, -1)
+
+    if EVCS_MODEL is None or EVCS_SCALER is None:
+        return jsonify({'error': 'EVCS model/scaler not loaded. Run training first or start app after training.'}), 500
+
+    Xs = EVCS_SCALER.transform(features)
+    pred = EVCS_MODEL.predict(Xs)
+
+    # Determine if binary or multiclass output
+    if pred.ndim == 1 or (pred.ndim == 2 and pred.shape[1] == 1):
+        label = int((pred.flatten() > 0.5)[0])
+        score = float(pred.flatten()[0])
+    else:
+        label = int(np.argmax(pred, axis=1)[0])
+        score = float(np.max(pred))
+
+    explanation = explain_attack_evcs(Xs.flatten(), EVCS_MODEL)
+    return jsonify({'label': label, 'score': score, 'explanation_top_features': explanation})
+
+@app.route('/predict_can', methods=['POST'])
+def predict_can():
+    global CAN_MODEL, CAN_SCALER
+    data = request.get_json(force=True)
+    features = np.array(data.get('features'))
+    if features.ndim == 1:
+        features = features.reshape(1, -1)
+
+    if CAN_MODEL is None or CAN_SCALER is None:
+        return jsonify({'error': 'CAN model/scaler not loaded. Train CAN model or start app after training.'}), 500
+
+    Xs = CAN_SCALER.transform(features)
+    pred = CAN_MODEL.predict(Xs)
+    label = int((pred.flatten() > 0.5)[0])
+    score = float(pred.flatten()[0])
+    return jsonify({'label': label, 'score': score})
+
+
+# ----------------------------- MITIGATION MEASURES & REQUIREMENTS -----------------------------
+MITIGATION_GUIDELINES = {
+    'network_segmentation': 'Separate EV charging station operational networks (OT) from corporate IT. Use firewalls and strict ACLs.',
+    'strong_auth': 'Use mutual TLS and certificate-based authentication for chargers and management systems. Rotate keys and use hardware-backed keystores when possible.',
+    'secure_can_gateway': 'Place a secure gateway that filters and rate-limits CAN IDs and validates message schemas before accepting messages onto the vehicle/charger bus.',
+    'anomaly_detection': 'Run both host-based and network-based anomaly detection. Combine signature-based IDS with ML anomaly detectors and cross-check alerts.',
+    'firmware_security': 'Sign firmware updates and use secure boot to prevent unauthorized firmware replacement. Monitor for firmware integrity.',
+    'logging_and_monitoring': 'Centralized logging, tamper-evident logs, and SIEM integration for long-term correlation.',
+    'rate_limiting_and_quarantine': 'Automatically throttle or isolate suspicious charging sessions until human investigation completes.',
+    'redundancy_and_fail-safe': 'Design chargers to default to a safe offline or read-only state when integrity checks fail, preserving user safety and grid stability.',
+    'privacy_and_data_minimization': 'Store only required telemetry and anonymize user PII before storage or analysis.'
+}
+
+# human-friendly mitigation write-up (short)
+MITIGATION_TEXT = """
+Key mitigation measures for EV Charging Stations (EVCS):
+
+1) Network & System Hardening
+   - Segment OT/IT, place chargers behind an EVCS gateway, implement strict firewall rules, and use VPNs for remote access.
+
+2) Authentication & Encryption
+   - Use mTLS / certificate-based authentication for backend APIs and chargers.
+   - Encrypt data at-rest and in-transit (TLS 1.2+), protect keys using HSM or secure enclaves.
+
+3) CAN Bus Protections
+   - Implement CAN filtering gateways, IDS/IPS capable of detecting replay/fuzzing/masquerade attacks.
+   - Whitelist expected message IDs and payload ranges per session.
+
+4) Detection & Response
+   - Deploy hybrid IDS: signature + anomaly ML models.
+   - Orchestrate automated response: quarantine charger, throttle charging, notify ops.
+
+5) Firmware & Supply Chain
+   - Signed firmware updates, secure boot, authenticated update channels.
+
+6) Operational Practices
+   - Logging, forensics-ready storage, periodic pen-testing, employee training, and incident playbooks.
+
+"""
+
+# ----------------------------- README for quick reference -----------------------------
+README = f"""
+EVCS IDS Demo
+=============
+Files/Artifacts produced by this single-file project:
+- {EVCS_MODEL_PATH}: Saved EVCS DNN model (Keras)
+- {EVCS_SCALER_PATH}: Scaler for EVCS features
+- {CAN_MODEL_PATH}: Saved CAN IDS model (Keras)
+- {CAN_SCALER_PATH}: Scaler for CAN features
+
+Requirements (example):
+- python 3.9+
+- pip install pandas numpy scikit-learn tensorflow flask joblib
+
+Usage examples:
+- Train EVCS detector: python EVCS_IDS_App.py --train_evcs
+- Train CAN IDS (synthetic demo): python EVCS_IDS_App.py --train_can
+- Run app (after training): python EVCS_IDS_App.py --run
+- Run quick built-in tests: python EVCS_IDS_App.py --run_tests
+
+API endpoints:
+- GET /            : simple preview page
+- POST /predict_evcs : JSON {"features": [f1, f2, ..., fn]} -> returns label, score, explanation
+- POST /predict_can  : JSON {"features": [f1, f2, ..., f32]} -> returns label, score
+
+Important notes:
+- This is a demonstration starter kit. For production you must obtain real CAN traces and high-quality labeled attack telemetry for EVCS sessions.
+- Add authentication, HTTPS, RBAC, input validation, rate limiting, and a hardened deployment (Kubernetes, container scans, image signing).
+
+Mitigation summary:
+{MITIGATION_TEXT}
+"""
+
+
+# ----------------------------- QUICK TESTS -----------------------------
+
+def run_quick_tests():
+    """Run a few lightweight checks to validate core functions without heavy training.
+    """
+    print('\nRunning quick tests...')
+
+    # Test synthetic CAN data generator
+    X, y = generate_synthetic_can_data(n_samples=200, n_features=8, attack_ratio=0.1)
+    assert X.shape == (200, 8), 'Synthetic CAN X shape mismatch'
+    assert y.shape == (200,), 'Synthetic CAN y shape mismatch'
+
+    # Test preprocessing with small dataframe
+    df = pd.DataFrame(X)
+    df['label'] = y
+    Xp, yp, scaler = preprocess_features(df, 'label', scaler=None, fit_scaler=True)
+    assert Xp.shape[0] == yp.shape[0] == 200
+
+    # Test model build
+    m = build_can_ids_model(input_dim=8)
+    out = m.predict(Xp[:4])
+    assert out.shape[0] == 4
+
+    # Test mitigation dict keys
+    required_keys = ['network_segmentation', 'firmware_security', 'logging_and_monitoring']
+    for k in required_keys:
+        assert k in MITIGATION_GUIDELINES, f'Mitigation key missing: {k}'
+
+    print('All quick tests passed.')
+
+
+# ----------------------------- CLI ENTRYPOINT -----------------------------
+
+def main():
+    global EVCS_MODEL, EVCS_SCALER, CAN_MODEL, CAN_SCALER
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--train_evcs', action='store_true')
+    parser.add_argument('--train_can', action='store_true')
+    parser.add_argument('--run', action='store_true')
+    parser.add_argument('--run_tests', action='store_true')
+    parser.add_argument('--epochs', type=int, default=10)
+    args = parser.parse_args()
+
+    print('EVCS IDS Demo starting...')
+    print('\n----- Mitigation summary (brief) -----\n')
+    print(MITIGATION_TEXT)
+
+    if args.run_tests:
+        run_quick_tests()
+        return
+
+    if args.train_evcs:
+        train_evcs_detector(epochs=args.epochs)
+
+    if args.train_can:
+        train_can_ids(epochs=max(5, args.epochs))
+
+    if args.run:
+        # load models if present
+        EVCS_MODEL, EVCS_SCALER, CAN_MODEL, CAN_SCALER = load_models()
+        if EVCS_MODEL is None:
+            print('Warning: EVCS model not found. /predict_evcs will fail until model is trained or available.')
+        if CAN_MODEL is None:
+            print('Warning: CAN IDS model not found. /predict_can will fail until model is trained or available.')
+        app.run(host='0.0.0.0', port=5000)
+
+if __name__ == '__main__':
+    main()
